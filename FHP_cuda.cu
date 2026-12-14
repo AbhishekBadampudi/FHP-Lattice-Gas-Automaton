@@ -197,17 +197,16 @@ __global__ void collision_kernel(Node* grid, Node* next_grid, curandState* state
         
         for (int d = 0; d < 3; ++d) {
             if (holes[d] && holes[d+3]) {
-                next_grid[i].bits[(d+1)%6] = 0;
-                next_grid[i].bits[(d+4)%6] = 0;
-                next_grid[i].bits[(d+5)%6] = 0;
-                next_grid[i].bits[(d+2)%6] = 0;
-                
+                // Move only ONE of the two head-on pairs into the holes,
+                // so that 4 particles stay 4 particles.
+                next_grid[i].bits[d] = 1;
+                next_grid[i].bits[d+3] = 1;
                 if (rand_val < 0.5f) {
-                    next_grid[i].bits[d] = 1;
-                    next_grid[i].bits[d+3] = 1;
+                    next_grid[i].bits[(d+1)%6] = 0;
+                    next_grid[i].bits[(d+4)%6] = 0;
                 } else {
-                    next_grid[i].bits[d] = 1;
-                    next_grid[i].bits[d+3] = 1;
+                    next_grid[i].bits[(d+5)%6] = 0;
+                    next_grid[i].bits[(d+2)%6] = 0;
                 }
                 break;
             }
@@ -215,6 +214,19 @@ __global__ void collision_kernel(Node* grid, Node* next_grid, curandState* state
     }
     
     states[i] = localState;
+}
+
+// Clears the destination grid before streaming. This is a separate kernel because
+// __syncthreads() only waits for the threads of one block: a block that clears its cells
+// late would delete particles that another block has already moved there.
+__global__ void clear_kernel(Node* grid) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    
+    if (x >= NX || y >= NY) return;
+    
+    int i = idx(x, y);
+    for (int d = 0; d < 6; ++d) grid[i].bits[d] = 0;
 }
 
 // Streaming kernel
@@ -225,11 +237,6 @@ __global__ void streaming_kernel(Node* grid, Node* next_grid) {
     if (x >= NX || y >= NY) return;
     
     int src_idx = idx(x, y);
-    
-    // Clear destination
-    for (int d = 0; d < 6; ++d) grid[src_idx].bits[d] = 0;
-    
-    __syncthreads();  // Ensure all threads cleared before writing
     
     if (next_grid[src_idx].type == NO_SLIP) return;
     
@@ -344,6 +351,7 @@ int main() {
     
     for (int t = 0; t <= MAX_STEPS; ++t) {
         collision_kernel<<<gridSize, blockSize>>>(d_grid, d_next_grid, d_states);
+        clear_kernel<<<gridSize, blockSize>>>(d_grid);
         streaming_kernel<<<gridSize, blockSize>>>(d_grid, d_next_grid);
         cudaDeviceSynchronize();
         

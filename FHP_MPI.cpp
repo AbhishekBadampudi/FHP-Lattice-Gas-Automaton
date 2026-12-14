@@ -222,8 +222,8 @@ void collision() {
                  int holes[6]; for(int d=0; d<6; ++d) holes[d] = !occ[d];
                  for (int d = 0; d < 3; ++d) {
                     if (holes[d] && holes[d+3]) {
-                        next_grid[i].bits[(d+1)%6] = 0; next_grid[i].bits[(d+4)%6] = 0;
-                        next_grid[i].bits[(d+5)%6] = 0; next_grid[i].bits[(d+2)%6] = 0;
+                        // Move only ONE of the two head-on pairs into the holes,
+                        // so that 4 particles stay 4 particles.
                         if (rand_val < 0.5) {
                             next_grid[i].bits[d] = 1; next_grid[i].bits[d+3] = 1;
                             next_grid[i].bits[(d+1)%6] = 0; next_grid[i].bits[(d+4)%6] = 0;
@@ -245,136 +245,66 @@ void streaming() {
         for(int d=0; d<6; ++d) grid[i].bits[d] = 0;
     }
 
-    // Exchange boundaries (fills ghost_left and ghost_right with data from neighbors)
+    // Fill ghost_left and ghost_right with the edge columns of the neighbours
+    // (state after the collision step)
     exchange_boundaries();
 
+    const int reflect_map[] = {0, 5, 4, 3, 2, 1};
+
+    // 1. Push the particles of this rank
     for (int x = 0; x < local_nx; ++x) {
         for (int y = 0; y < NY; ++y) {
             int src_idx = idx(x, y);
-            
-            // Check the SOURCE node (next_grid)
-            // Wait! In FHP we iterate over TARGET or SOURCE?
-            // Your serial code iterates over SOURCE and pushes to TARGET.
-            // Let's stick to that.
-            
             if (next_grid[src_idx].type == NO_SLIP) continue;
 
             for (int d = 0; d < 6; ++d) {
-                if (next_grid[src_idx].bits[d] == 1) {
-                    int nx, ny; // Relative to local_nx
-                    int parity = y % 2;
-                    int dx[] = {1, parity, parity-1, -1, parity-1, parity};
-                    int dy[] = {0, 1, 1, 0, -1, -1};
-                    
-                    nx = x + dx[d];
-                    ny = y + dy[d];
-                    
-                    // Handle Y Boundaries (Global)
-                    if (ny < 0 || ny >= NY) {
-                         int reflect_map[] = {0, 5, 4, 3, 2, 1};
-                         grid[src_idx].bits[reflect_map[d]] = 1;
-                         continue;
-                    }
+                if (next_grid[src_idx].bits[d] != 1) continue;
 
-                    // Handle X Boundaries (Ghost / Periodic)
-                    // Case 1: Particle stays inside local domain
-                    if (nx >= 0 && nx < local_nx) {
-                         int target_idx = idx(nx, ny);
-                         if (next_grid[target_idx].type == NO_SLIP) {
-                             grid[src_idx].bits[(d+3)%6] = 1; // Bounce
-                         } else {
-                             grid[target_idx].bits[d] = 1; // Move
-                         }
-                    }
-                    // Case 2: Particle goes RIGHT (into neighbor)
-                    // We don't write to neighbor's memory. We ignore it.
-                    // The neighbor will "pull" it? No, push streaming is hard in MPI.
-                    
-                    /* 
-                       CRITICAL CHANGE FOR MPI: 
-                       It is much easier to iterate over TARGET nodes (Pull Scheme)
-                       or handle boundary writes carefully.
-                       
-                       Actually, let's stick to PUSH but ignore writes that go off-screen.
-                       BUT: How do we receive particles coming IN?
-                       
-                       Ah, we need to process the GHOST buffers.
-                       The ghost buffers contain the 'next_grid' state of the neighbor's edge.
-                    */
+                int nx, ny;
+                bool inside = get_neighbor_local(x, y, d, nx, ny);
+
+                // Slip walls at the top and bottom
+                if (ny < 0 || ny >= NY) {
+                    grid[src_idx].bits[reflect_map[d]] = 1;
+                    continue;
                 }
+
+                // Type of the target cell. Outside this rank it is known from the ghost column.
+                int target_type;
+                if (inside)      target_type = next_grid[idx(nx, ny)].type;
+                else if (nx < 0) target_type = ghost_left[ny].type;
+                else             target_type = ghost_right[ny].type;
+
+                if (target_type == NO_SLIP) {
+                    grid[src_idx].bits[(d+3)%6] = 1;   // bounce back from the obstacle
+                } else if (inside) {
+                    grid[idx(nx, ny)].bits[d] = 1;     // move inside this rank
+                }
+                // Otherwise the particle leaves this rank. The neighbour receives it in step 2.
             }
         }
     }
-    
-    // PROCESS GHOSTS (Particles entering from neighbors)
-    // Left Ghost (x = -1)
-    for(int y=0; y<NY; ++y) {
-        if(ghost_left[y].type == NO_SLIP) continue; // Should not happen
-        for(int d=0; d<6; ++d) {
-            if(ghost_left[y].bits[d]) {
-                // Calculate where it lands in our domain
-                // It comes from x=-1. 
-                int parity = y%2;
-                int dx = (d==0 || d==1 || d==5) ? 1 : ((d==3)? -1 : 0); // Rough check
-                // Actually reuse neighbor logic
-                int dx_val[] = {1, parity, parity-1, -1, parity-1, parity};
-                int dy_val[] = {0, 1, 1, 0, -1, -1};
-                
-                int nx = -1 + dx_val[d]; // Relative to our start
-                int ny = y + dy_val[d];
-                
-                if (nx >= 0 && nx < local_nx && ny >= 0 && ny < NY) {
-                     // It entered our domain!
-                     int target_idx = idx(nx, ny);
-                     if (next_grid[target_idx].type == NO_SLIP) {
-                         // Bounces back to ghost... ignore (it's neighbor's problem)
-                     } else {
-                         grid[target_idx].bits[d] = 1;
-                     }
-                }
+
+    // 2. Take over the particles that enter from the ghost columns at x = -1 and x = local_nx
+    for (int side = 0; side < 2; ++side) {
+        const std::vector<Node>& ghost = (side == 0) ? ghost_left : ghost_right;
+        const int ghost_x = (side == 0) ? -1 : local_nx;
+
+        for (int y = 0; y < NY; ++y) {
+            if (ghost[y].type == NO_SLIP) continue;
+
+            for (int d = 0; d < 6; ++d) {
+                if (ghost[y].bits[d] != 1) continue;
+
+                int nx, ny;
+                bool inside = get_neighbor_local(ghost_x, y, d, nx, ny);
+                if (!inside || ny < 0 || ny >= NY) continue;   // does not enter this rank
+
+                int target_idx = idx(nx, ny);
+                if (next_grid[target_idx].type != NO_SLIP) grid[target_idx].bits[d] = 1;
+                // If the target is solid, the neighbour bounces its particle back in step 1.
             }
         }
-    }
-    
-    // Right Ghost (x = local_nx)
-    for(int y=0; y<NY; ++y) {
-         if(ghost_right[y].type == NO_SLIP) continue;
-         for(int d=0; d<6; ++d) {
-            if(ghost_right[y].bits[d]) {
-                int parity = y%2;
-                int dx_val[] = {1, parity, parity-1, -1, parity-1, parity};
-                int dy_val[] = {0, 1, 1, 0, -1, -1};
-                
-                int nx = local_nx + dx_val[d]; // Start from right edge
-                // Wait, ghost_right is the column AT x=local_nx
-                // So relative to us, it is at x=local_nx.
-                
-                // Correct.
-                // If particle moves LEFT (dx < 0), it might enter.
-                
-                // Actually, ghost_right is the neighbor's x=0.
-                // It is effectively at our x=local_nx.
-                
-                int target_x = local_nx + dx_val[d]; 
-                // This logic is getting tricky. 
-                
-                // Let's simplify:
-                // A particle at ghost_right (x=local_nx) moving West (d=3) lands at:
-                // x = local_nx - 1. (Inside our domain).
-                // We write to grid[idx(local_nx-1, y)].
-                
-                // Re-calculate target
-                int final_x = local_nx + dx_val[d]; // relative to local 0
-                int final_y = y + dy_val[d];
-                
-                if (final_x >= 0 && final_x < local_nx && final_y >=0 && final_y < NY) {
-                    int t_idx = idx(final_x, final_y);
-                    if(next_grid[t_idx].type != NO_SLIP) {
-                        grid[t_idx].bits[d] = 1;
-                    }
-                }
-            }
-         }
     }
 }
 
